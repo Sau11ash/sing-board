@@ -1,0 +1,317 @@
+name: sing-board sync
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'setup 补齐 v1.2.0 附件，sync 检查上游并生成签名草稿'
+        required: true
+        type: choice
+        options: [setup, sync]
+        default: setup
+      update_readme:
+        description: '仅在 setup 时，把未修改的初始 README 换成项目中文说明'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 3 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: sing-board-sync
+  cancel-in-progress: false
+env:
+  VERSION: 1.2.${{ github.run_number }}
+
+jobs:
+  setup:
+    if: github.repository == 'Sau11ash/sing-board' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'setup'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Verify the public files and attach only missing assets to v1.2.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="https://raw.githubusercontent.com/Sau11ash/sing-board/3466a386a6fa15620c4a084e0eb7e76e783425d3"
+          tag=v1.2.0
+          repo=Sau11ash/sing-board
+          gh api "repos/$repo/releases/tags/$tag" > release.json
+          jq -e '.id == 494436989 and .tag_name == "v1.2.0" and .draft == false and .prerelease == false' release.json >/dev/null
+          cat > SHA256SUMS <<'HASHES'
+          2625982bb62f892de0495c6f18bada3c54be73e8cf342ac87cacfedcd382a925  sing-board-1.2.0-debian.tar.gz
+          c149eb663b4ad0c3aa65b5dfd38123ed487acea82725ddd99eed7ede34eb3e57  sing-board-1.2.0-source.zip
+          HASHES
+          missing=()
+          while read -r expected file; do
+            if jq -e --arg name "$file" 'any(.assets[]; .name==$name)' release.json >/dev/null; then
+              gh release download "$tag" --repo "$repo" --pattern "$file" --output "$file"
+            else
+              curl --proto '=https' --retry 3 -fsSL "$base/$file" -o "$file"
+              missing+=("$file")
+            fi
+            echo "$expected  $file" | sha256sum -c -
+          done < SHA256SUMS
+          if (( ${#missing[@]} )); then
+            jq -e '(.immutable // false) == false' release.json >/dev/null
+            gh release upload "$tag" --repo "$repo" "${missing[@]}"
+          fi
+          mkdir verify
+          gh release download "$tag" --repo "$repo" --pattern 'sing-board-1.2.0-*' --dir verify
+          (cd verify && sha256sum -c ../SHA256SUMS)
+          echo '两个 v1.2.0 附件已下载复核，SHA-256 与原件相同。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the optional Chinese README only over the untouched placeholder
+        if: inputs.update_readme
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          path='repos/Sau11ash/sing-board/contents/README.md'
+          original=aa354feb4bb80cdad4d78c53596b5ea534999d86
+          current=$(gh api "$path?ref=main" --jq .sha)
+          if [[ "$current" != "$original" ]]; then
+            echo 'README 已有更改，保留现有内容。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat > README.md <<'README_END'
+          # sing-board
+
+          An independent HTTPS dashboard for sing-box on Debian.
+
+          基于 [SagerNet/sing-box-dashboard](https://github.com/SagerNet/sing-box-dashboard) 的非官方项目。网页、登录和本机管理由独立的 systemd 服务提供。即使 sing-box 停止，仍可在网络可达时登录面板并启动内核。
+
+          [下载 Debian 安装包](https://github.com/Sau11ash/sing-board/releases/download/v1.2.0/sing-board-1.2.0-debian.tar.gz) · [完整源码](https://github.com/Sau11ash/sing-board/releases/download/v1.2.0/sing-board-1.2.0-source.zip) · [所有版本](https://github.com/Sau11ash/sing-board/releases)
+
+          ## 功能
+
+          - 保留上游 Dashboard 的概述、组、连接、日志、工具和设置。
+          - 在连接页直接选择设备 IP，支持 IPv4 和 IPv6。按匹配规则或实际出站节点分组，按时间、时长、速率或流量排序。
+          - 在「设置 → 核心」校验、上传或下载单个配置文件，也可以启动和重启本机 sing-box。
+          - 独立 HTTPS 登录。支持从自己信任的发布仓库获取签名更新，默认关闭。
+
+          ## 安装条件
+
+          适用于 Debian + systemd，安装包包含 amd64 和 arm64。建议使用官方 sing-box 1.14.10 和默认的 sing-box.service，服务用户为 sing-box。要求配置为单个普通文件 `/etc/sing-box/config.json`，并启用本机可用的 `services` 中的 `api` 服务。首次安装请保留原有的 Dashboard 设置。
+
+          ### 在 Debian 上安装 v1.2.0
+
+          在可信 SSH 终端中执行。需要 curl、tar、sudo 及 sha256sum。把示例地址替换成 Debian 实际使用的私网 IPv4 地址。仅允许可信设备访问 9091，不要向公网开放。
+
+          ```sh
+          (
+            set -eu
+            cd "$(mktemp -d)"
+            pkg=sing-board-1.2.0-debian.tar.gz
+            curl -fSL --proto '=https' -o "$pkg" "https://github.com/Sau11ash/sing-board/releases/download/v1.2.0/$pkg"
+            echo "2625982bb62f892de0495c6f18bada3c54be73e8cf342ac87cacfedcd382a925  $pkg" | sha256sum -c -
+            tar -xzf "$pkg"
+            cd sing-board-1.2.0
+            sudo sh install.sh 192.168.1.20
+          )
+          ```
+
+          安装器只启动或重启 sing-board。打开安装器打印的 HTTPS 地址，先在浏览器证书详情中核对 SSH 终端显示的 SHA-256 指纹。自签名证书有效期一年，维护说明见安装包内的 README.md。
+
+          ```sh
+          sudo /usr/local/bin/sing-board fingerprint
+          sudo cat /etc/sing-board/admin-key
+          ```
+
+          第二条命令显示本机的管理员登录密钥。只在核对证书后输入，不要把密钥、节点信息或完整配置上传到 GitHub。面板初次登录后请先检查连接列表并校验配置。若不再使用内核自带网页，可关闭 api 服务内的 dashboard 选项。保留 api 服务本身。若仅本机访问该 API，建议将其监听地址限制为 127.0.0.1。
+
+          ### 更换配置与停用
+
+          上传文件上限为 8 MiB，确认后会重新校验、替换配置并重启内核，现有代理连接会中断。若原服务和 API 健康，新配置启动失败且磁盘文件未被其他进程更改，面板会尝试恢复本次替换前的内容。服务状态与 API 探测不保证代理、DNS 或路由正常。请自行保留可用配置和 SSH 访问途径。
+
+          ```sh
+          sudo systemctl status sing-board --no-pager
+          sudo journalctl -u sing-board -n 40 --no-pager
+          ```
+
+          执行 `sudo systemctl disable --now sing-board` 可停用面板并保留设置。
+
+          ## 发布与源码
+
+          仓库的 [同步工作流](https://github.com/Sau11ash/sing-board/actions/workflows/sync.yml) 以 v1.2.0 源码附件作为固定基线，检查官方 Dashboard 的 main 分支，把定制修改应用到独立的构建目录。版本通过测试和签名后生成草稿，由维护者审核发布。只有配置了对应公钥及发布仓库的机器才能启用签名更新。更新范围仅限面板程序。
+
+          完整的开发文件位于每个版本的 `sing-board-版本号-source.zip` 附件。GitHub 页面自带的 Source code 下载项是标签对应的仓库快照。构建命令、修改说明和许可证见源码包内的 README.md、NOTICE.txt、LICENSE 和 COPYING。
+
+          本项目在 GPL-3.0-or-later 下分发，感谢 SagerNet 和上游贡献者。
+          README_END
+          jq -n --arg sha "$original" --rawfile body README.md '{message:"Document installation and signed updates",branch:"main",sha:$sha,content:($body|@base64)}' |
+            gh api --method PUT "$path" --input - --silent
+          echo '中文项目说明已提交至 main。' >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    if: github.repository == 'Sau11ash/sing-board' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.mode == 'sync')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rev: ${{ steps.plan.outputs.rev }}
+      themes: ${{ steps.plan.outputs.themes }}
+    steps:
+      - name: Compare the official dashboard with recent releases and drafts
+        id: plan
+        shell: bash
+        env:
+          HAS_KEY: ${{ secrets.BOARD_SIGNING_KEY != '' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$HAS_KEY" != "true" ]]; then
+            echo '尚未配置 BOARD_SIGNING_KEY，本次跳过构建。配置后选择 sync 手动运行。' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          api=repos/SagerNet/sing-box-dashboard
+          rev=$(gh api "$api/commits/main" --jq .sha)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+          echo "上游提交为 $rev。" >> "$GITHUB_STEP_SUMMARY"
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          themes=$(gh api "$api/contents/vendor/iterm2-color-schemes?ref=$rev" --jq .sha)
+          [[ "$themes" =~ ^[0-9a-f]{40}$ ]]
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+    # This job runs before the build and never receives the signing key.
+  plan:
+    needs: check
+    if: needs.check.outputs.rev != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      required: ${{ steps.releases.outputs.required }}
+    steps:
+      - name: Check drafts as well as published builds
+        id: releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ needs.check.outputs.rev }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          if jq -e --arg marker "Upstream $REV" 'any(.[]; ((.body // "") | contains($marker)))' releases.json >/dev/null; then
+            echo "已有同一提交的草稿或发行版，跳过重复构建。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "required=yes" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [check, plan]
+    if: needs.plan.outputs.required == 'yes'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions: {}
+    env:
+      REV: ${{ needs.check.outputs.rev }}
+      THEMES: ${{ needs.check.outputs.themes }}
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify the baseline before adding the new upstream snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ && "$THEMES" =~ ^[0-9a-f]{40}$ ]]
+          curl --proto '=https' -fsSL --retry 3 -o base.zip "https://github.com/$GITHUB_REPOSITORY/releases/download/v1.2.0/sing-board-1.2.0-source.zip"
+          echo 'c149eb663b4ad0c3aa65b5dfd38123ed487acea82725ddd99eed7ede34eb3e57  base.zip' | sha256sum -c -
+          unzip -q base.zip
+          curl --proto '=https' -fsSL --retry 3 -o upstream.tar.gz "https://codeload.github.com/SagerNet/sing-box-dashboard/tar.gz/$REV"
+          if [[ "$THEMES" != 27cbbb5ee7e98ff15484e7342b07a20606260176 ]]; then
+            curl --proto '=https' -fsSL --retry 3 -o themes.tar.gz "https://codeload.github.com/mbadolato/iTerm2-Color-Schemes/tar.gz/$THEMES"
+          fi
+          cd sing-board
+          python3 scripts/refresh.py
+          node prepare.mjs
+      - name: Compile and test in isolation
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sing-board
+          (cd build && npx --yes pnpm@12.28.0 install --frozen-lockfile)
+          sh check.sh
+          go test -mod=vendor ./...
+          go vet -mod=vendor ./...
+          python3 -m venv "$RUNNER_TEMP/board-venv"
+          source "$RUNNER_TEMP/board-venv/bin/activate"
+          python3 -m pip install --quiet playwright==1.62.0
+          python3 -m playwright install --with-deps chromium
+          bash tests/run-browser.sh
+          bash scripts/package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sing-board-candidate
+          path: |
+            output/sing-board-linux-amd64
+            output/sing-board-linux-arm64
+            output/sing-board-*-source.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    needs: [check, build]
+    if: needs.build.result == 'success'
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sing-board-candidate
+          path: output
+      - name: Sign manifests on a clean runner without executing the candidate
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.BOARD_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^1\.2\.[0-9]+$ ]]
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "请在仓库的 Actions Secrets 中设置 BOARD_SIGNING_KEY" >&2
+            exit 1
+          fi
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          mkdir signed
+          for arch in amd64 arm64; do
+            file=sing-board-linux-$arch
+            test -s "output/$file"
+            cp "output/$file" "signed/$file"
+            digest=$(sha256sum "signed/$file" | cut -d ' ' -f 1)
+            printf 'sing-board %s linux-%s %s\n' "$VERSION" "$arch" "$digest" > "signed/$file.manifest"
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "signed/$file.manifest" -out "signed/$file.sig"
+            test "$(stat -c %s "signed/$file.sig")" = 64
+            openssl pkey -in "$key" -pubout -out public.pem
+            openssl pkeyutl -verify -pubin -inkey public.pem -rawin -in "signed/$file.manifest" -sigfile "signed/$file.sig"
+          done
+          cp "output/sing-board-$VERSION-source.zip" signed/
+          test -s "signed/sing-board-$VERSION-source.zip"
+      - name: Wait for manual review in Releases
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ needs.check.outputs.rev }}
+        run: |
+          set -euo pipefail
+          [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
+          printf 'Upstream %s\n\n[上游提交](https://github.com/SagerNet/sing-box-dashboard/commit/%s)\n\n请核对改动与测试结果，确认后再发布。仅更新面板。\n\n' "$REV" "$REV" > notes.md
+          (cd signed && sha256sum * | sed 's/^/    /') >> notes.md
+          gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "sing-board $VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY" signed/*
+          echo "请到 Releases 审核 v$VERSION 草稿。" >> "$GITHUB_STEP_SUMMARY"
