@@ -7,7 +7,7 @@ on:
         required: true
         type: choice
         options: [setup, sync]
-        default: setup
+        default: sync
       update_readme:
         description: '仅在 setup 时，把未修改的初始 README 换成项目中文说明'
         type: boolean
@@ -20,7 +20,7 @@ concurrency:
   group: sing-board-sync
   cancel-in-progress: false
 env:
-  VERSION: 1.2.${{ github.run_number }}
+  VERSION: 1.3.${{ github.run_number }}
 
 jobs:
   setup:
@@ -195,7 +195,7 @@ jobs:
           set -euo pipefail
           [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
-          if jq -e --arg marker "Upstream $REV" 'any(.[]; ((.body // "") | contains($marker)))' releases.json >/dev/null; then
+          if jq -e --arg marker "sing-board 1.3 / Upstream $REV" 'any(.[]; ((.body // "") | contains($marker)))' releases.json >/dev/null; then
             echo "已有同一提交的草稿或发行版，跳过重复构建。" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -233,6 +233,825 @@ jobs:
           if [[ "$THEMES" != 27cbbb5ee7e98ff15484e7342b07a20606260176 ]]; then
             curl --proto '=https' -fsSL --retry 3 -o themes.tar.gz "https://codeload.github.com/mbadolato/iTerm2-Color-Schemes/tar.gz/$THEMES"
           fi
+      - name: Apply the revocable session store and private state directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sing-board
+          git apply --ignore-space-change --whitespace=nowarn - <<'BOARD_PATCH'
+          diff --git a/deploy/sing-board.service b/deploy/sing-board.service
+          --- a/deploy/sing-board.service
+          +++ b/deploy/sing-board.service
+          @@ -15,4 +15,6 @@
+           TimeoutStopSec=15
+           UMask=0077
+          +StateDirectory=sing-board
+          +StateDirectoryMode=0700
+           NoNewPrivileges=yes
+           PrivateTmp=yes
+          diff --git a/main.go b/main.go
+          --- a/main.go
+          +++ b/main.go
+          @@ -33,5 +33,5 @@
+           )
+
+          -var version = "1.2.0"
+          +var version = "1.3.0"
+           var upstreamRev = "c586589d5f7b80f7959c04eb4f26bb298c502d5f"
+
+          @@ -53,4 +53,5 @@
+               KeyHash           []byte
+               Cert, Key, Verify []byte
+          +    Remembered        map[string]int64
+           }
+           type request struct {
+          @@ -252,4 +253,6 @@
+                   return e
+               }
+          +    store := newDeviceStore(statePath, b)
+          +    b.Remembered = store.load()
+               runner := exec.Command("/proc/self/exe", "serve")
+               runner.Env = []string{"PATH=/usr/bin:/bin", "HOME=/nonexistent"}
+          @@ -292,4 +295,6 @@
+                           log.Print(e)
+                       }
+          +        case "devices":
+          +            res = store.save(req.Data)
+                   case "upgrade":
+                       if e = installRelease(binary, b.Verify, req); e != nil {
+          diff --git a/server.go b/server.go
+          --- a/server.go
+          +++ b/server.go
+          @@ -49,6 +49,7 @@
+
+           type session struct {
+          -    ctx context.Context
+          -    end context.CancelFunc
+          +    ctx    context.Context
+          +    end    context.CancelFunc
+          +    issued int64 // zero for an ordinary session
+           }
+           type boardServer struct {
+          @@ -58,4 +59,5 @@
+               static    http.Handler
+               mu        sync.Mutex
+          +    authMu    sync.Mutex // serialize writes, without blocking session checks on disk I/O
+               sessions  map[string]session
+               failures  map[string][]time.Time
+          @@ -70,5 +72,12 @@
+                   origin = "https://" + b.Settings.Listen
+               }
+          -    return &boardServer{origin: origin, op: op, key: b.KeyHash, static: http.FileServer(http.FS(dist)), sessions: map[string]session{}, failures: map[string][]time.Time{}, updates: newUpdates(b, op), mutations: make(chan struct{}, 1)}
+          +    s := &boardServer{origin: origin, op: op, key: b.KeyHash, static: http.FileServer(http.FS(dist)), sessions: map[string]session{}, failures: map[string][]time.Time{}, updates: newUpdates(b, op), mutations: make(chan struct{}, 1)}
+          +    now := time.Now()
+          +    for id, issued := range b.Remembered {
+          +        if validDevice(id, issued, now.Unix()) {
+          +            s.sessions[id] = makeSession(issued, now)
+          +        }
+          +    }
+          +    return s
+           }
+           func serve(b boot, op operation) error {
+          @@ -118,9 +127,12 @@
+               }
+               ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+          +    s.authMu.Lock()
+          +    defer s.authMu.Unlock()
+               s.mu.Lock()
+               defer s.mu.Unlock()
+               now := time.Now()
+               for id, v := range s.sessions {
+          -        if v.ctx.Err() != nil {
+          +        if !v.alive(now) {
+          +            v.end()
+                       delete(s.sessions, id)
+                   }
+          @@ -140,13 +152,34 @@
+                   return
+               }
+          -    if len(s.sessions) >= 48 {
+          +    var old string
+          +    if c, err := r.Cookie(cookieName); err == nil {
+          +        old = hash([]byte(c.Value))
+          +    }
+          +    prior, replacing := s.sessions[old]
+          +    if len(s.sessions) >= maxSessions && !replacing {
+                   problem(w, 429, "登录会话过多")
+                   return
+               }
+               delete(s.failures, ip)
+          -    ctx, cancel := context.WithTimeout(context.Background(), 8*time.Hour)
+               token := randomKey()
+          -    s.sessions[hash([]byte(token))] = session{ctx, cancel}
+          -    http.SetCookie(w, cookie(token, 8*3600))
+          +    id := hash([]byte(token))
+          +    age := 8 * 3600
+          +    var issued int64
+          +    if r.Header.Get("X-Remember-Device") == "1" {
+          +        age = deviceLifetime
+          +        issued = now.Unix()
+          +    }
+          +    if issued != 0 || prior.issued != 0 {
+          +        if err := s.persistLocked(old, id, issued); err != "" {
+          +            problem(w, 503, err)
+          +            return
+          +        }
+          +    }
+          +    if replacing {
+          +        prior.end()
+          +        delete(s.sessions, old)
+          +    }
+          +    s.sessions[id] = makeSession(issued, now)
+          +    http.SetCookie(w, cookie(token, age))
+               send(w, 200, result{State: "ok"})
+           }
+          @@ -189,5 +222,5 @@
+               sess, ok := s.sessions[id]
+               s.mu.Unlock()
+          -    if !ok || sess.ctx.Err() != nil {
+          +    if !ok || !sess.alive(time.Now()) {
+                   problem(w, 401, "请重新登录")
+                   return
+          @@ -204,8 +237,8 @@
+               switch act {
+               case "logout":
+          -        s.mu.Lock()
+          -        sess.end()
+          -        delete(s.sessions, id)
+          -        s.mu.Unlock()
+          +        if err := s.revoke(id); err != "" {
+          +            problem(w, 503, err)
+          +            return
+          +        }
+                   http.SetCookie(w, cookie("", -1))
+                   send(w, 200, result{State: "ok"})
+          diff --git a/devices.go b/devices.go
+          new file mode 100644
+          --- /dev/null
+          +++ b/devices.go
+          @@ -0,0 +1,154 @@
+          +package main
+          +
+          +import (
+          +    "context"
+          +    "crypto/hmac"
+          +    "crypto/sha256"
+          +    "encoding/hex"
+          +    "encoding/json"
+          +    "os"
+          +    "path/filepath"
+          +    "syscall"
+          +    "time"
+          +)
+          +
+          +const (
+          +    statePath          = "/var/lib/sing-board/devices.json"
+          +    deviceLifetime     = 30 * 24 * 3600
+          +    maxSessions        = 48
+          +    maxDevices         = 32 // Leave room for short logins even after many lost cookies.
+          +    storageUnavailable = "无法保存登录状态。旧版服务请先启用登录存储，或关闭「记住此设备」后登录。"
+          +)
+          +
+          +// Only the supervisor accesses the systemd state directory. Bind each snapshot
+          +// to this installation's admin key and origin. No cookie values are sent to it.
+          +type deviceStore struct {
+          +    path string
+          +    key  []byte
+          +}
+          +
+          +type deviceFile struct {
+          +    Issued map[string]int64 `json:"issued"`
+          +    MAC    []byte           `json:"mac"`
+          +}
+          +
+          +func newDeviceStore(path string, b boot) deviceStore {
+          +    m := hmac.New(sha256.New, b.KeyHash)
+          +    m.Write([]byte("sing-board/devices/v1\x00" + b.Settings.Listen + "\x00" + b.Settings.External))
+          +    return deviceStore{path, m.Sum(nil)}
+          +}
+          +
+          +func (d deviceStore) mac(issued map[string]int64) []byte {
+          +    raw, _ := json.Marshal(issued)
+          +    m := hmac.New(sha256.New, d.key)
+          +    m.Write(raw)
+          +    return m.Sum(nil)
+          +}
+          +
+          +func privatePath(path string, dir bool) bool {
+          +    f, err := os.Lstat(path)
+          +    if err != nil || f.Mode().Perm()&0077 != 0 || f.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+          +        return false
+          +    }
+          +    if dir {
+          +        return f.IsDir()
+          +    }
+          +    return f.Mode().IsRegular() && f.Size() <= 8192
+          +}
+          +
+          +func validDevice(id string, issued, now int64) bool {
+          +    if len(id) != sha256.Size*2 || issued <= 0 || issued > now || issued <= now-deviceLifetime {
+          +        return false
+          +    }
+          +    _, err := hex.DecodeString(id)
+          +    return err == nil
+          +}
+          +
+          +func (d deviceStore) load() map[string]int64 {
+          +    if !privatePath(filepath.Dir(d.path), true) || !privatePath(d.path, false) {
+          +        return nil
+          +    }
+          +    data, err := os.ReadFile(d.path)
+          +    var v deviceFile
+          +    if err != nil || json.Unmarshal(data, &v) != nil || len(v.Issued) > maxDevices || !hmac.Equal(v.MAC, d.mac(v.Issued)) {
+          +        return nil
+          +    }
+          +    now := time.Now().Unix()
+          +    for id, issued := range v.Issued {
+          +        if !validDevice(id, issued, now) {
+          +            delete(v.Issued, id)
+          +        }
+          +    }
+          +    return v.Issued
+          +}
+          +
+          +func (d deviceStore) save(raw []byte) result {
+          +    var issued map[string]int64
+          +    if len(raw) > 8192 || json.Unmarshal(raw, &issued) != nil || issued == nil || len(issued) > maxDevices {
+          +        return fail("无效的设备记录")
+          +    }
+          +    now := time.Now().Unix()
+          +    for id, at := range issued {
+          +        if at <= now-deviceLifetime {
+          +            delete(issued, id)
+          +        } else if !validDevice(id, at, now) {
+          +            return fail("无效的设备记录")
+          +        }
+          +    }
+          +    data, err := json.Marshal(deviceFile{issued, d.mac(issued)})
+          +    if err != nil || !privatePath(filepath.Dir(d.path), true) || writeAtomic(d.path, data, 0600, -1, -1) != nil {
+          +        return fail(storageUnavailable)
+          +    }
+          +    return result{State: "ok"}
+          +}
+          +
+          +func makeSession(issued int64, now time.Time) session {
+          +    until := now.Add(8 * time.Hour)
+          +    if issued != 0 {
+          +        until = time.Unix(issued+deviceLifetime, 0)
+          +    }
+          +    ctx, end := context.WithDeadline(context.Background(), until)
+          +    return session{ctx: ctx, end: end, issued: issued}
+          +}
+          +
+          +func (v session) alive(now time.Time) bool {
+          +    return v.ctx.Err() == nil && (v.issued == 0 || (v.issued <= now.Unix() && v.issued > now.Unix()-deviceLifetime))
+          +}
+          +
+          +// Caller holds authMu and mu. authMu serializes mutations, but release mu while
+          +// waiting for the private pipe so that ongoing requests can check their session.
+          +// Commit before acknowledging login or logout, including replacement logins.
+          +func (s *boardServer) persistLocked(remove, add string, issued int64) string {
+          +    next := make(map[string]int64)
+          +    now := time.Now()
+          +    for id, v := range s.sessions {
+          +        if id != remove && v.issued != 0 && v.alive(now) {
+          +            next[id] = v.issued
+          +        }
+          +    }
+          +    if issued != 0 {
+          +        next[add] = issued
+          +    }
+          +    if len(next) > maxDevices {
+          +        return "记住的设备已满，请先在另一台设备退出，或关闭「记住此设备」后登录。"
+          +    }
+          +    raw, _ := json.Marshal(next)
+          +    s.mu.Unlock()
+          +    defer s.mu.Lock()
+          +    return s.op(request{Action: "devices", Data: raw}).Failure
+          +}
+          +
+          +func (s *boardServer) revoke(id string) string {
+          +    s.authMu.Lock()
+          +    defer s.authMu.Unlock()
+          +    s.mu.Lock()
+          +    defer s.mu.Unlock()
+          +    if v, ok := s.sessions[id]; ok {
+          +        if v.issued != 0 && s.persistLocked(id, "", 0) != "" {
+          +            return "登录记录删除失败，请检查存储并重试退出。"
+          +        }
+          +        v.end()
+          +        delete(s.sessions, id)
+          +    }
+          +    return ""
+          +}
+          BOARD_PATCH
+          gofmt -w main.go server.go devices.go
+          sha256sum -c - <<'BOARD_HASHES'
+          0a591832291ab2533967ea57119a2a956820ea0ce2a9d8188e838b003f1b1583  deploy/sing-board.service
+          8e990260d1ba6f72c2f1320a53b8678f24d5cc3c6d5ffed1a9ad0d5f0116e220  main.go
+          3e532a0f321e57df71e11939045a5cb831cc2bf3f8fc99241e14eb6b21ecb5b8  server.go
+          0bb1312d008bb208672c30f32647ba77ca294b9016d18ae1ca9c46940ec1bbc9  devices.go
+          BOARD_HASHES
+      - name: Apply the login switch, documentation and version policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sing-board
+          git apply --ignore-space-change --whitespace=nowarn - <<'BOARD_PATCH'
+          diff --git a/README.md b/README.md
+          --- a/README.md
+          +++ b/README.md
+          @@ -12,10 +12,10 @@
+           ## 安装
+
+          -把 sing-board-1.2.0-debian.tar.gz 通过 SFTP 传到 Debian 登录用户的主目录。Windows 也可在下载目录打开 PowerShell，用 `scp .\sing-board-1.2.0-debian.tar.gz 用户名@主机IP:~/`。在 SSH 中执行以下命令，最后的示例 IP 请换成 Debian 本机实际局域网地址。
+          +把 sing-board-1.3.0-debian.tar.gz 通过 SFTP 传到 Debian 登录用户的主目录。Windows 也可在下载目录打开 PowerShell，用 `scp .\sing-board-1.3.0-debian.tar.gz 用户名@主机IP:~/`。在 SSH 中执行以下命令，最后的示例 IP 请换成 Debian 本机实际局域网地址。
+
+           ```sh
+           cd ~
+          -tar -xzf sing-board-1.2.0-debian.tar.gz
+          -cd sing-board-1.2.0
+          +tar -xzf sing-board-1.3.0-debian.tar.gz
+          +cd sing-board-1.3.0
+           sudo sh install.sh 192.168.1.20
+           ```
+          @@ -24,8 +24,28 @@
+
+           1. 打开安装器打印的 HTTPS 地址，例如 https://192.168.1.20:9091/ 。首次生成自签名证书，浏览器可能提示不受信任。通过浏览器证书详情对照可信 SSH 窗口打印的 SHA-256 指纹。不能核对、指纹不符或使用陌生网络时，请勿输入密钥。可以改用自己信任且名称匹配的证书。
+          -2. 在 SSH 中执行 `sudo cat /etc/sing-board/admin-key`，复制这一行到登录框。请勿发给别人或放进仓库。独立登录有效期 8 小时。每台能登录的设备都能下载完整配置、替换配置和重启内核。
+          +2. 在 SSH 中执行 `sudo cat /etc/sing-board/admin-key`，复制这一行到登录框。请勿发给别人或放进仓库。普通登录最长 8 小时，重启面板即失效。每台能登录的设备都能下载完整配置、替换配置和重启内核。
+           3. 检查概述与连接，进入「设置 → 核心」先点「校验配置」。如果 API 没连上，也可以直接访问同一地址的 `/#/settings/core`。此页只操作面板所在机器，即使其他页面选择了远程服务器。
+           4. 确认正常后，若没有其他客户端依赖旧的局域网 API，可把原 services 中 type 为 api 的 listen 改成 127.0.0.1，保留 listen_port、secret 及其他所需字段，删除这个 api 服务中的 dashboard 字段或设为 false。只有网页资源由面板提供，服务本身仍需启用。不要直接覆盖整份配置。若仍需原 Dashboard，可保留原字段。原来开放的 9090 不受新登录页保护。
+           5. 在「设置 → 核心」上传自己的完整 config.json。文件上限 8 MiB。程序先用本机 sing-box check 校验，确认替换后再校验一次。操作会中断现有代理连接，浏览器可能要等几十秒。只想重启已有配置时点「重启内核」并确认即可。下载时请妥善保存敏感内容。
+          +
+          +## 记住此设备
+          +
+          +在自己的手机和电脑上分别打开面板，用现有管理密钥登录前打开「记住此设备 30 天」。从登录时间起固定 30 天，不随访问延长。面板重启、升级到兼容版本或主机重启后继续生效。浏览器清除本站 Cookie、无痕窗口关闭或访问地址变更后可能需要重新输入。请只在信任的设备上开启，其他能使用此浏览器的人也能操作面板。
+          +
+          +在「设置 → sing-board」或「设置 → 核心」退出登录会撤销当前浏览器的凭证。若提示重试退出，请检查磁盘空间和服务权限后重试。设备丢失时，执行 `sudo /usr/local/bin/sing-board reset && sudo systemctl restart sing-board` 更换管理密钥并注销所有设备。没有单独的账户系统。
+          +
+          +服务用 HTTPS、HttpOnly、SameSite=Strict Cookie 记录随机令牌。只有启用此功能的登录才写入 /var/lib/sing-board/devices.json。文件为 root 所有，权限 0600，内容是令牌摘要、签发时间和完整性校验。失效记录不会恢复使用，下次保存时会清理。最多保留 32 个长期会话，达到上限后仍可使用普通登录。请勿将文件提交到仓库。
+          +
+          +### 从 1.2 版升级
+          +
+          +使用本版完整安装包会自动配置登录存储。若只通过旧版面板的签名更新替换了程序，旧 systemd 服务仍缺少 StateDirectory。只在这种情况下用 SSH 执行一次下列命令。此操作会重启面板，不重启内核。
+          +
+          +```sh
+          +sudo install -d -m 0755 /etc/systemd/system/sing-board.service.d &&
+          +printf '[Service]\nStateDirectory=sing-board\nStateDirectoryMode=0700\n' | sudo tee /etc/systemd/system/sing-board.service.d/30-remember-device.conf >/dev/null &&
+          +sudo systemctl daemon-reload &&
+          +sudo systemctl restart sing-board &&
+          +sudo systemctl is-active sing-board
+          +```
+
+           ## 运行范围与异常
+          @@ -53,5 +73,5 @@
+           ## 可选更新
+
+          -未设置仓库时不检查更新。GitHub 的流程和安装说明见随包提供的 GitHub 指南及 sync.yml。启用后自动检查签名版本，可选自动安装或手动确认。更新只替换面板程序，不更新内核、安装脚本、服务单元或个人配置。更新后会退出登录。若新版不能启动并报告就绪，systemd 下次拉起时尝试恢复旧的面板程序。成功报告就绪后不会保留旧版程序。仅更新面板的机制不能保证所有页面运行正常，发布前请检查变更。
+          +未设置仓库时不检查更新。安装包内 github/sync.yml 适用于 Sau11ash/sing-board，保留签名更新和手动审核发布流程。启用后自动检查签名版本，可选自动安装或手动确认。更新只替换面板程序，不更新内核、安装脚本、服务单元或个人配置。普通登录在更新后失效，已记住的设备在有效期内保留登录。若新版不能启动并报告就绪，systemd 下次拉起时尝试恢复旧的面板程序。成功报告就绪后不会保留旧版程序。仅更新面板的机制不能保证所有页面运行正常，发布前请检查变更。
+
+           ## 源码构建
+          diff --git a/README.zh-CN.txt b/README.zh-CN.txt
+          --- a/README.zh-CN.txt
+          +++ b/README.zh-CN.txt
+          @@ -1,8 +1,9 @@
+          -sing-board 1.2.0
+          +sing-board 1.3.0
+           独立的 sing-box 管理面板，基于 SagerNet/sing-box-dashboard，非官方版本。
+
+           连接页可按设备 IP 筛选，按匹配规则或实际出站节点分组。
+           管理本机请进入「设置 → 核心」。可校验、下载、上传配置，启动或重启 sing-box。
+          -配置文件含敏感信息，请只在可信设备上使用，操作后退出登录。
+          +配置文件含敏感信息，请只在可信设备上使用，共享设备上请及时退出登录。
+          +登录默认有效 8 小时。选中「记住此设备 30 天」可在同一浏览器保持登录，到期后需再次验证。
+           「设置 → sing-board」显示面板版本及更新状态。更新仓库默认留空。
+           许可信息见 licenses/NOTICE.txt、licenses/LICENSE 和 licenses/COPYING。
+          diff --git a/NOTICE.txt b/NOTICE.txt
+          --- a/NOTICE.txt
+          +++ b/NOTICE.txt
+          @@ -1,3 +1,3 @@
+          -sing-board 1.2.0 | 2026-12-23
+          +sing-board 1.3.0 | 2026-12-23
+           Independent, unofficial work derived from SagerNet/sing-box-dashboard
+           revision c586589d5f7b80f7959c04eb4f26bb298c502d5f.
+          @@ -8,6 +8,7 @@
+           core and release management, and the Connections view with device selector,
+           rule and outbound groups, ordering, translations and an independent identity.
+          +Version 1.3 adds optional, revocable 30-day device sessions on 2026-12-23.
+           The upstream snapshot is kept intact and overlays are applied at build time.
+          -Corresponding source supplied alongside the build as sing-board-1.2.0-source.zip.
+          +Corresponding source supplied alongside the build as sing-board-1.3.0-source.zip.
+           Original source https://github.com/SagerNet/sing-box-dashboard
+           Terminal themes from mbadolato/iTerm2-Color-Schemes 27cbbb5ee7e98ff15484e7342b07a20606260176.
+          diff --git a/extension/src/views/Board.tsx b/extension/src/views/Board.tsx
+          --- a/extension/src/views/Board.tsx
+          +++ b/extension/src/views/Board.tsx
+          @@ -2,5 +2,5 @@
+           import { useI18n } from "../app/i18n";
+           import { navigate } from "../app/context";
+          -import { Badge, Brand, Button, DataLine, Dialog, Field, NavRow, Spinner } from "../components/ui";
+          +import { Badge, Brand, Button, DataLine, Dialog, Field, NavRow, Spinner, Toggle } from "../components/ui";
+           import { PageHeader } from "../components/PageHeader";
+           import { Icon } from "../components/Icon";
+          @@ -13,8 +13,12 @@
+           }
+
+          -async function request(name: string, body?: BodyInit, digest?: string) {
+          +async function request(name: string, body?: BodyInit, digest?: string, remember = false) {
+             const res = await fetch("/board/v1/" + name, {
+               method: "POST", cache: "no-store", credentials: "same-origin",
+          -    body, headers: { "X-Sing-Board": "1", ...(digest ? { "X-Previous": digest } : {}) },
+          +    body, headers: {
+          +      "X-Sing-Board": "1",
+          +      ...(digest ? { "X-Previous": digest } : {}),
+          +      ...(remember && name === "login" ? { "X-Remember-Device": "1" } : {}),
+          +    },
+             });
+             if (!res.ok) {
+          @@ -28,4 +32,5 @@
+           export function BoardGate({ children }: { children: ReactNode }) {
+             const L = useText();
+          +  const [remember, setRemember] = useState(false);
+             const [ready, setReady] = useState<boolean | null>(null);
+             const [error, setError] = useState("");
+          @@ -54,5 +59,5 @@
+                 setError("");
+                 const key = new FormData(event.currentTarget).get("key");
+          -      try { await request("login", String(key)); setReady(true); }
+          +      try { await request("login", String(key), undefined, remember); setRemember(false); setReady(true); }
+                 catch (e) { setError((e as Error).message); }
+                 finally { setBusy(false); }
+          @@ -62,5 +67,8 @@
+                   <input className="input" autoComplete="current-password" type="password" name="key" required maxLength={128} />
+                 </Field>
+          -      <p className={styles.note}>{L("使用安装时生成的独立密钥。", "使用安裝時產生的獨立金鑰。", "Use the key generated during setup.")}</p>
+          +      <div className={styles.remember}>
+          +        <Toggle label={L("记住此设备 30 天", "記住此裝置 30 天", "Remember this device for 30 days")}
+          +          value={remember} onChange={setRemember} disabled={busy} />
+          +      </div>
+                 {error && <p role="alert" className={styles.error}>{error}</p>}
+                 <div className={styles.submit}><Button type="submit" disabled={busy} variant="primary">
+          diff --git a/extension/src/views/Board.module.css b/extension/src/views/Board.module.css
+          --- a/extension/src/views/Board.module.css
+          +++ b/extension/src/views/Board.module.css
+          @@ -24,4 +24,8 @@
+             font-size: var(--text-base);
+             color: var(--text-secondary);
+          +}
+          +
+          +.remember {
+          +  margin: var(--space-12) 0 var(--space-16);
+           }
+
+          diff --git a/scripts/refresh.py b/scripts/refresh.py
+          --- a/scripts/refresh.py
+          +++ b/scripts/refresh.py
+          @@ -10,5 +10,5 @@
+
+           rev, themes, version = (os.environ[n] for n in ("REV", "THEMES", "VERSION"))
+          -if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in [rev, themes]) or not re.fullmatch(r"1\.2\.[1-9]\d{0,5}", version):
+          +if not all(re.fullmatch(r"[a-f0-9]{40}", value) for value in [rev, themes]) or not re.fullmatch(r"1\.3\.[1-9]\d{0,5}", version):
+               raise SystemExit("Invalid build identifiers")
+
+          @@ -43,5 +43,5 @@
+               path = Path(name)
+               text = path.read_text().replace("c586589d5f7b80f7959c04eb4f26bb298c502d5f", rev).replace("27cbbb5ee7e98ff15484e7342b07a20606260176", themes)
+          -    text = text.replace("1.2.0", version)
+          +    text = text.replace("1.3.0", version)
+               if name == "NOTICE.txt":
+                   text += f"\nRefreshed on {datetime.date.today()} using upstream {rev}.\n"
+          BOARD_PATCH
+          sha256sum -c - <<'BOARD_HASHES'
+          35da79d1f05281e148452067c0b3d336671f3fa451bef22d8981363bc5153fd7  README.md
+          74b84594b5593ac82be9cd021f7271fcf2f2e42289f337706173a538e95e24b2  README.zh-CN.txt
+          81e43cd3904016b366101f18c55e021ba6baa509f347ee4555a04e03f44f4ec5  NOTICE.txt
+          746c0a617fd5328988be00c9f5cb934cf4dc20cebdcaa4430b387ecf3e4d51fc  extension/src/views/Board.tsx
+          d728307dc3d3aeeef857e154b5be4924837393836f1a96d32668c9b876d11452  extension/src/views/Board.module.css
+          3ba9894445ee8f1027e0e03808f920dc1de6083a972f90bf1d52d136d2c33623  scripts/refresh.py
+          BOARD_HASHES
+      - name: Apply session and browser regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sing-board
+          git apply --ignore-space-change --whitespace=nowarn - <<'BOARD_PATCH'
+          diff --git a/devices_test.go b/devices_test.go
+          new file mode 100644
+          --- /dev/null
+          +++ b/devices_test.go
+          @@ -0,0 +1,219 @@
+          +package main
+          +
+          +import (
+          +    "bytes"
+          +    "crypto/sha256"
+          +    "encoding/json"
+          +    "fmt"
+          +    "net/http"
+          +    "net/http/httptest"
+          +    "os"
+          +    "path/filepath"
+          +    "strings"
+          +    "sync"
+          +    "testing"
+          +    "time"
+          +)
+          +
+          +func deviceEnv(t *testing.T) (string, boot, deviceStore) {
+          +    t.Helper()
+          +    key := randomKey()
+          +    h := sha256.Sum256([]byte(key))
+          +    b := boot{Settings: settings{Listen: "127.0.0.1:9091"}, KeyHash: h[:]}
+          +    dir := t.TempDir()
+          +    must(t, os.Chmod(dir, 0700))
+          +    return key, b, newDeviceStore(filepath.Join(dir, "devices.json"), b)
+          +}
+          +func launchTestBoard(t *testing.T, b boot, store deviceStore) *boardServer {
+          +    t.Helper()
+          +    store = newDeviceStore(store.path, b)
+          +    b.Remembered = store.load()
+          +    s := newBoard(b, func(q request) result {
+          +        if q.Action != "devices" {
+          +            t.Errorf("unexpected private action %s", q.Action)
+          +            return fail("denied")
+          +        }
+          +        return store.save(q.Data)
+          +    })
+          +    t.Cleanup(func() {
+          +        for _, v := range s.sessions {
+          +            v.end()
+          +        }
+          +    })
+          +    return s
+          +}
+          +func callBoard(s *boardServer, act, body string, remember bool, c *http.Cookie) *httptest.ResponseRecorder {
+          +    r := httptest.NewRequest("POST", s.origin+prefix+act, strings.NewReader(body))
+          +    r.Header.Set("Origin", s.origin)
+          +    r.Header.Set("X-Sing-Board", "1")
+          +    if remember {
+          +        r.Header.Set("X-Remember-Device", "1")
+          +    }
+          +    if c != nil {
+          +        r.AddCookie(c)
+          +    }
+          +    w := httptest.NewRecorder()
+          +    s.ServeHTTP(w, r)
+          +    return w
+          +}
+          +func assertCode(t *testing.T, w *httptest.ResponseRecorder, code int) {
+          +    t.Helper()
+          +    if w.Code != code {
+          +        t.Fatalf("status %d want %d: %s", w.Code, code, w.Body.String())
+          +    }
+          +}
+          +func TestRememberDevice(t *testing.T) {
+          +    key, b, store := deviceEnv(t)
+          +    s := launchTestBoard(t, b, store)
+          +    assertCode(t, callBoard(s, "login", "wrong", true, nil), 401)
+          +    assertCode(t, callBoard(s, "devices", "{}", true, nil), 401)
+          +    short := callBoard(s, "login", key, false, nil).Result().Cookies()[0]
+          +    if short.MaxAge != 28800 {
+          +        t.Fatal("changed default")
+          +    }
+          +    if _, e := os.Stat(store.path); !os.IsNotExist(e) {
+          +        t.Fatal("ordinary login wrote to disk")
+          +    }
+          +    a := callBoard(s, "login", key, true, nil).Result().Cookies()[0]
+          +    c := callBoard(s, "login", key, true, nil).Result().Cookies()[0]
+          +    if !a.Secure || !a.HttpOnly || a.SameSite != http.SameSiteStrictMode || a.Path != "/" || a.Domain != "" || a.MaxAge != 2592000 || a.Value == c.Value {
+          +        t.Fatal("remember cookie")
+          +    }
+          +    assertCode(t, callBoard(s, "devices", "{}", true, a), 404)
+          +    data, e := os.ReadFile(store.path)
+          +    must(t, e)
+          +    for _, v := range []string{key, a.Value, c.Value, short.Value, hash([]byte(short.Value))} {
+          +        if bytes.Contains(data, []byte(v)) {
+          +            t.Fatal("persisted raw credential or short login")
+          +        }
+          +    }
+          +    f, e := os.Stat(store.path)
+          +    must(t, e)
+          +    if f.Mode().Perm() != 0600 || len(store.load()) != 2 {
+          +        t.Fatal("storage permissions/count")
+          +    }
+          +    s = launchTestBoard(t, b, store)
+          +    assertCode(t, callBoard(s, "session", "", false, short), 401)
+          +    assertCode(t, callBoard(s, "session", "", false, a), 200)
+          +    assertCode(t, callBoard(s, "session", "", false, c), 200)
+          +    assertCode(t, callBoard(s, "session", "", false, &http.Cookie{Name: cookieName, Value: a.Value + "x"}), 401)
+          +    ctx := s.sessions[hash([]byte(a.Value))].ctx
+          +    logout := callBoard(s, "logout", "", false, a)
+          +    assertCode(t, logout, 200)
+          +    if logout.Result().Cookies()[0].MaxAge >= 0 || ctx.Err() == nil {
+          +        t.Fatal("session still running")
+          +    }
+          +    assertCode(t, callBoard(s, "session", "", false, a), 401)
+          +    s = launchTestBoard(t, b, store)
+          +    assertCode(t, callBoard(s, "session", "", false, a), 401)
+          +    assertCode(t, callBoard(s, "session", "", false, c), 200)
+          +    reset := b
+          +    h := sha256.Sum256([]byte(randomKey()))
+          +    reset.KeyHash = h[:]
+          +    assertCode(t, callBoard(launchTestBoard(t, reset, store), "session", "", false, c), 401)
+          +    moved := b
+          +    moved.Settings.Listen = "127.0.0.1:9010"
+          +    assertCode(t, callBoard(launchTestBoard(t, moved, store), "session", "", false, c), 401)
+          +    // Logging in again replaces the old token, including when opting out.
+          +    next := callBoard(s, "login", key, false, c).Result().Cookies()[0]
+          +    if next.MaxAge != 28800 || len(store.load()) != 0 {
+          +        t.Fatal("opting out")
+          +    }
+          +    assertCode(t, callBoard(s, "session", "", false, c), 401)
+          +    assertCode(t, callBoard(s, "session", "", false, next), 200)
+          +}
+          +func TestRememberIntegrityAndExpiry(t *testing.T) {
+          +    _, b, d := deviceEnv(t)
+          +    c := &http.Cookie{Name: cookieName, Value: randomKey()}
+          +    id := hash([]byte(c.Value))
+          +    now := time.Now().Unix()
+          +    put := func(issued int64, valid bool) {
+          +        data := map[string]int64{id: issued}
+          +        mac := d.mac(data)
+          +        if !valid {
+          +            mac[0] ^= 1
+          +        }
+          +        raw, e := json.Marshal(deviceFile{data, mac})
+          +        must(t, e)
+          +        must(t, os.WriteFile(d.path, raw, 0600))
+          +    }
+          +    for _, bad := range []int64{now - deviceLifetime, now + 600, 0, -1} {
+          +        put(bad, true)
+          +        assertCode(t, callBoard(launchTestBoard(t, b, d), "session", "", false, c), 401)
+          +    }
+          +    put(now, false)
+          +    assertCode(t, callBoard(launchTestBoard(t, b, d), "session", "", false, c), 401)
+          +    put(now-deviceLifetime+300, true)
+          +    s := launchTestBoard(t, b, d)
+          +    assertCode(t, callBoard(s, "session", "", false, c), 200)
+          +    until, _ := s.sessions[id].ctx.Deadline()
+          +    if until.Unix() != now+300 || s.sessions[id].alive(until) {
+          +        t.Fatal("reboot extended expiry")
+          +    }
+          +    must(t, os.Chmod(d.path, 0644))
+          +    if len(d.load()) != 0 {
+          +        t.Fatal("insecure permissions")
+          +    }
+          +    if d.save([]byte("null")).Failure == "" || d.save([]byte(fmt.Sprintf(`{"bad":%d}`, now))).Failure == "" {
+          +        t.Fatal("invalid snapshot")
+          +    }
+          +}
+          +func TestStorageErrors(t *testing.T) {
+          +    key, b, d := deviceEnv(t)
+          +    s := launchTestBoard(t, b, d)
+          +    dir := filepath.Dir(d.path)
+          +    must(t, os.Chmod(dir, 0755))
+          +    opt := callBoard(s, "login", key, true, nil)
+          +    assertCode(t, opt, 503)
+          +    if len(opt.Result().Cookies()) > 0 || len(s.sessions) > 0 {
+          +        t.Fatal("false success")
+          +    }
+          +    assertCode(t, callBoard(s, "login", key, false, nil), 200)
+          +    must(t, os.Chmod(dir, 0700))
+          +    c := callBoard(s, "login", key, true, nil).Result().Cookies()[0]
+          +    must(t, os.Chmod(dir, 0755))
+          +    assertCode(t, callBoard(s, "logout", "", false, c), 503)
+          +    must(t, os.Chmod(dir, 0700))
+          +    assertCode(t, callBoard(s, "logout", "", false, c), 200)
+          +    if len(d.load()) != 0 {
+          +        t.Fatal("retry failed")
+          +    }
+          +}
+          +func TestConcurrentDevices(t *testing.T) {
+          +    key, b, d := deviceEnv(t)
+          +    s := launchTestBoard(t, b, d)
+          +    var wg sync.WaitGroup
+          +    all := make(chan *http.Cookie, maxDevices)
+          +    for range maxDevices {
+          +        wg.Add(1)
+          +        go func() {
+          +            defer wg.Done()
+          +            w := callBoard(s, "login", key, true, nil)
+          +            if w.Code != 200 {
+          +                t.Errorf("login status %d", w.Code)
+          +                return
+          +            }
+          +            all <- w.Result().Cookies()[0]
+          +        }()
+          +    }
+          +    wg.Wait()
+          +    if len(d.load()) != maxDevices {
+          +        t.Fatal("dropped login")
+          +    }
+          +    assertCode(t, callBoard(s, "login", key, true, nil), 503)
+          +    assertCode(t, callBoard(s, "login", key, false, nil), 200)
+          +    close(all)
+          +    for c := range all {
+          +        wg.Add(1)
+          +        go func() {
+          +            defer wg.Done()
+          +            if callBoard(s, "logout", "", false, c).Code != 200 {
+          +                t.Error("logout failed")
+          +            }
+          +        }()
+          +    }
+          +    wg.Wait()
+          +    if len(d.load()) != 0 {
+          +        t.Fatal("dropped revocation")
+          +    }
+          +}
+          diff --git a/integration_test.go b/integration_test.go
+          --- a/integration_test.go
+          +++ b/integration_test.go
+          @@ -35,4 +35,7 @@
+               b := boot{Settings: settings{Listen: "127.0.0.1:18767"}, KeyHash: key[:], Cert: c, Key: k}
+               dir := t.TempDir()
+          +    must(t, os.Chmod(dir, 0700))
+          +    store := newDeviceStore(filepath.Join(dir, "devices.json"), b)
+          +    b.Remembered = store.load()
+               path := filepath.Join(dir, "config.json")
+               fixture := []byte(`{"services":[{"type":"api","listen":"127.0.0.1","listen_port":18766,"secret":"test-only"}]}`)
+          @@ -71,4 +74,6 @@
+                   if q.Action == "ready" {
+                       fmt.Println("BOARD_READY")
+          +        } else if q.Action == "devices" {
+          +            res = store.save(q.Data)
+                   } else if q.Action == "target" && state != "active" {
+                       res = fail("offline")
+          diff --git a/tests/smoke.py b/tests/smoke.py
+          --- a/tests/smoke.py
+          +++ b/tests/smoke.py
+          @@ -1,4 +1,4 @@
+           """Exercise the production build against the local test service; no real devices."""
+          -import os, sys
+          +import os, sys, time
+           from pathlib import Path
+           from playwright.sync_api import sync_playwright, expect
+          @@ -40,8 +40,25 @@
+               page.goto(BASE)
+               page.locator('input[name=key]').wait_for()
+          +    remember=page.get_by_role("switch",name="记住此设备 30 天")
+          +    expect(remember).not_to_be_checked()
+               page.screenshot(path=str(OUT/'login.png'))
+          +    page.set_viewport_size(dict(width=360,height=780))
+          +    remember.click()
+          +    expect(remember).to_be_checked()
+          +    page.screenshot(path=str(OUT/'remember-mobile.png'))
+          +    assert page.evaluate("document.body.scrollWidth <= window.innerWidth")
+          +    page.set_viewport_size(dict(width=1280,height=900))
+               page.locator('input[name=key]').fill('browser-test')
+               page.get_by_role('button',name='登录',exact=True).click()
+               expect(page.get_by_text('暂时无法连接本机内核')).to_be_visible()
+          +    cookie=next(c for c in page.context.cookies() if c["name"]=="__Host-sing-board")
+          +    assert cookie["secure"] and cookie["httpOnly"] and cookie["sameSite"]=="Strict"
+          +    assert abs(cookie["expires"]-time.time()-2592000)<60
+          +    stored=page.evaluate("JSON.stringify([localStorage,sessionStorage,document.cookie])")
+          +    assert cookie["value"] not in stored and "browser-test" not in stored
+          +    another=page.context.new_page()
+          +    another.goto(BASE)
+          +    expect(another.get_by_text('暂时无法连接本机内核')).to_be_visible()
+          +    another.close()
+               page.screenshot(path=str(OUT/'offline.png'))
+               page.get_by_role('button',name='核心 本机').click()
+          @@ -74,5 +91,5 @@
+               photo(page,'running')
+               page.goto(BASE+'#/settings/app')
+          -    expect(page.get_by_text('1.2.0',exact=True)).to_be_visible()
+          +    expect(page.get_by_text('1.3.0',exact=True)).to_be_visible()
+               photo(page,'updates')
+               page.goto(BASE+'#/connections')
+          @@ -211,5 +228,6 @@
+           with sync_playwright() as p:
+               browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM'))
+          -    page=browser.new_page(ignore_https_errors=True,locale='zh-CN',viewport={'width':1280,'height':900},service_workers="block")
+          +    ctx=browser.new_context(ignore_https_errors=True,locale='zh-CN',viewport={'width':1280,'height':900},service_workers="block")
+          +    page=ctx.new_page()
+               try:
+                   test(page)
+          @@ -225,4 +243,12 @@
+                       page.get_by_role('button',name="登出").click()
+                       expect(page.locator('input[name=key]')).to_be_visible()
+          +            expect(page.get_by_role("switch",name="記住此裝置 30 天")).not_to_be_checked()
+          +            assert not any(c["name"]=="__Host-sing-board" for c in page.context.cookies())
+          +            page.locator("input[name=key]").fill("browser-test")
+          +            page.get_by_role("button",name="登入",exact=True).click()
+          +            expect(page.get_by_text('上傳設定',exact=True)).to_be_visible()
+          +            cookie=next(c for c in page.context.cookies() if c["name"]=="__Host-sing-board")
+          +            assert abs(cookie["expires"]-time.time()-28800)<60
+          +            print("PASS · remember toggle, cookie lifetimes, reopen, storage isolation and logout")
+                       assert not errors,errors
+                       print("PASS · offline access, local API proxy, login, check, upload, download, cancel, restart, updates, logout")
+          BOARD_PATCH
+          gofmt -w devices_test.go integration_test.go
+          sha256sum -c - <<'BOARD_HASHES'
+          10b41fdb3bc14187a14131c7a9f0457fda902abf40a4606cf0c1d9d976fa1c67  devices_test.go
+          583c933f91fd016fb7582b36ccab2a48ed33e60013c3921aa86071366e89bc64  integration_test.go
+          b51a05ca30b564ec33c1fd40e6273c16214892dca4670f5ab86b7d54a9f0c327  tests/smoke.py
+          BOARD_HASHES
+      - name: Refresh the upstream snapshot and prepare the dashboard
+        shell: bash
+        run: |
+          set -euo pipefail
           cd sing-board
           python3 scripts/refresh.py
           node prepare.mjs
@@ -279,7 +1098,7 @@ jobs:
           SIGNING_KEY: ${{ secrets.BOARD_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          [[ "$VERSION" =~ ^1\.2\.[0-9]+$ ]]
+          [[ "$VERSION" =~ ^1\.3\.[0-9]+$ ]]
           if [[ -z "$SIGNING_KEY" ]]; then
             echo "请在仓库的 Actions Secrets 中设置 BOARD_SIGNING_KEY" >&2
             exit 1
@@ -311,7 +1130,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$REV" =~ ^[0-9a-f]{40}$ ]]
-          printf 'Upstream %s\n\n[上游提交](https://github.com/SagerNet/sing-box-dashboard/commit/%s)\n\n请核对改动与测试结果，确认后再发布。仅更新面板。\n\n' "$REV" "$REV" > notes.md
+          printf 'sing-board 1.3 / Upstream %s\n\n[上游提交](https://github.com/SagerNet/sing-box-dashboard/commit/%s)\n\n新增可撤销的「记住此设备 30 天」。1.2 版仅通过网页升级时，请按源码 README.md 配置 StateDirectory。仅更新面板。\n\n' "$REV" "$REV" > notes.md
           (cd signed && sha256sum * | sed 's/^/    /') >> notes.md
           gh release create "v$VERSION" --draft --target "$GITHUB_SHA" --title "sing-board $VERSION" --notes-file notes.md --repo "$GITHUB_REPOSITORY" signed/*
           echo "请到 Releases 审核 v$VERSION 草稿。" >> "$GITHUB_STEP_SUMMARY"
